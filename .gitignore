@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 .env
+data/vector_store/
+vector_store/
+.chroma/
