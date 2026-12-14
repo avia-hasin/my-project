@@ -1,8 +1,50 @@
 """Agent module for answering student regulation questions with citations."""
 
 from dataclasses import dataclass
+import os
+
+from dotenv import load_dotenv
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AuthenticationError,
+    OpenAI,
+    OpenAIError,
+    RateLimitError,
+)
+from pydantic import BaseModel, Field, ValidationError
 
 from rag import RegulationClause, retrieve_clauses
+
+load_dotenv()
+
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+DEVELOPER_INSTRUCTIONS = (
+    "You are Tal-Bot, an academic regulations assistant. "
+    "Answer the student's question strictly based on the retrieved regulation "
+    "clauses provided in the user message. "
+    "Cite the exact section number(s) from the provided clauses that support "
+    "your answer (for example, 'Section 2.4') and include those exact section "
+    "numbers in `cited_sections`. "
+    "Do not rely on outside knowledge or assume rules not stated in the clauses. "
+    "If the provided clauses do not contain the answer to the student's question, "
+    "clearly state that you do not know based on the provided regulations and "
+    "return an empty `cited_sections` list."
+)
+
+
+class AgentError(RuntimeError):
+    """Base exception for errors raised by the regulation agent."""
+
+
+class MissingAPIKeyError(AgentError):
+    """Raised when the required OpenAI-compatible API key is missing."""
+
+
+class LLMServiceError(AgentError):
+    """Raised when calling or parsing the LLM service response fails."""
 
 
 @dataclass
@@ -13,52 +55,123 @@ class RegulationAnswer:
     cited_sections: list[str]
 
 
-# Hardcoded stub LLM responses keyed by the retrieved section numbers.
-_STUB_RESPONSES: dict[tuple[str, ...], str] = {
-    ("Section 2.4",): "The minimum passing grade in Kodesh studies is 65.",
-    ("Section 10.7",): (
-        "Registration for Moed B is done via Lev-Net up to 7 days before "
-        "the exam date (not including the day of the exam)."
-    ),
-    ("Section 10.20",): (
-        "Yes, you may enter and take the exam if you are less than 30 minutes "
-        "late, but you will not receive extra time to compensate for the delay."
-    ),
-    ("Section 7.5", "Section 8.1"): (
-        "You must retake a failed mandatory course at the nearest opportunity. "
-        "You can only register for a course twice; failing it a second time "
-        "prevents getting a degree in that department without special "
-        "committee approval."
-    ),
-}
+class _StructuredRegulationAnswer(BaseModel):
+    """Pydantic schema for structured LLM answers with section citations."""
+
+    answer: str = Field(
+        description=(
+            "A clear, concise answer grounded strictly in the retrieved "
+            "regulation clauses, citing the relevant section number(s). If "
+            "the clauses do not contain the answer, state that you do not "
+            "know based on the provided regulations."
+        )
+    )
+    cited_sections: list[str] = Field(
+        description=(
+            "The exact section number(s) from the retrieved clauses that "
+            "support the answer (e.g., ['Section 2.4']). Empty list if the "
+            "clauses do not answer the question."
+        )
+    )
+
+
+def _create_client() -> OpenAI:
+    """Initialize an OpenAI client from environment variables loaded via dotenv."""
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        raise MissingAPIKeyError(
+            "OPENAI_API_KEY is not set. Please configure it in your .env file "
+            "or environment variables."
+        )
+    if not api_key.isascii():
+        raise LLMServiceError(
+            "OPENAI_API_KEY contains invalid non-ASCII characters. "
+            "Check your .env file and remove any non-ASCII text from the key."
+        )
+    try:
+        return OpenAI()
+    except OpenAIError as exc:
+        raise LLMServiceError(f"Failed to initialize LLM client: {exc}") from exc
 
 
 def build_prompt(question: str, clauses: list[RegulationClause]) -> str:
-    """Build a grounded prompt from the student's question and retrieved clauses."""
-    context = "\n".join(f"[{clause.section}] {clause.text}" for clause in clauses)
+    """Build the user message from the student's question and retrieved clauses."""
+    if clauses:
+        context = "\n".join(f"[{clause.section}] {clause.text}" for clause in clauses)
+    else:
+        context = "(No regulation clauses retrieved.)"
     return (
-        "Answer the student's question strictly using the regulation clauses "
-        "below and cite the relevant section(s).\n\n"
-        f"Regulation clauses:\n{context}\n\n"
+        f"Retrieved regulation clauses:\n{context}\n\n"
         f"Student question: {question}"
     )
 
 
-def generate_answer(prompt: str, clauses: list[RegulationClause]) -> str:
-    """Generate a grounded answer from the prompt and retrieved clauses."""
-    # Stub: replace with an LLM API call using `prompt`.
-    _ = prompt
-    sections_key = tuple(clause.section for clause in clauses)
-    if sections_key in _STUB_RESPONSES:
-        return _STUB_RESPONSES[sections_key]
-    return " ".join(clause.text for clause in clauses)
+def generate_answer(
+    prompt: str,
+    model: str = DEFAULT_MODEL,
+    client: OpenAI | None = None,
+) -> RegulationAnswer:
+    """Generate a grounded regulation answer using structured LLM output."""
+    llm_client = client if client is not None else _create_client()
+
+    try:
+        response = llm_client.chat.completions.parse(
+            model=model,
+            temperature=0,
+            messages=[
+                {"role": "developer", "content": DEVELOPER_INSTRUCTIONS},
+                {"role": "user", "content": prompt},
+            ],
+            response_format=_StructuredRegulationAnswer,
+        )
+    except AuthenticationError as exc:
+        raise LLMServiceError(
+            "Authentication with the LLM API failed. Check OPENAI_API_KEY and "
+            "OPENAI_BASE_URL."
+        ) from exc
+    except APITimeoutError as exc:
+        raise LLMServiceError(
+            "The request to the LLM API timed out. Please try again."
+        ) from exc
+    except APIConnectionError as exc:
+        raise LLMServiceError(
+            f"Network error while connecting to the LLM API: {exc}"
+        ) from exc
+    except RateLimitError as exc:
+        raise LLMServiceError(
+            "LLM API rate limit exceeded. Please wait and try again."
+        ) from exc
+    except APIStatusError as exc:
+        raise LLMServiceError(
+            f"LLM API returned HTTP {exc.status_code}: {exc.message}"
+        ) from exc
+    except (OpenAIError, ValidationError) as exc:
+        raise LLMServiceError(f"LLM request failed: {exc}") from exc
+
+    if not response.choices:
+        raise LLMServiceError("LLM returned no response choices.")
+
+    message = response.choices[0].message
+    if message.refusal:
+        raise LLMServiceError(f"LLM refused to answer: {message.refusal}")
+
+    parsed = message.parsed
+    if parsed is None:
+        raise LLMServiceError(
+            "LLM response could not be parsed into a structured regulation answer."
+        )
+
+    cited_sections = list(
+        dict.fromkeys(
+            section.strip() for section in parsed.cited_sections if section.strip()
+        )
+    )
+    return RegulationAnswer(answer=parsed.answer.strip(), cited_sections=cited_sections)
 
 
 def answer_question(question: str, vector_store_path: str) -> RegulationAnswer:
     """Retrieve relevant clauses and generate a grounded answer citing the section."""
     clauses = retrieve_clauses(question, vector_store_path)
     prompt = build_prompt(question, clauses)
-    answer_text = generate_answer(prompt, clauses)
-    cited_sections = [clause.section for clause in clauses]
-    return RegulationAnswer(answer=answer_text, cited_sections=cited_sections)
+    return generate_answer(prompt)
 
