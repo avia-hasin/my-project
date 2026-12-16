@@ -4,7 +4,7 @@ import argparse
 import os
 
 from rag import index_regulations
-from ui import run_chat
+import ui
 
 DEFAULT_REGULATIONS_PATH = "data/regulations.md"
 DEFAULT_VECTOR_STORE_PATH = "data/vector_store"
@@ -16,8 +16,8 @@ def run_indexing(regulations_path: str, vector_store_path: str) -> None:
 
 
 def run_app(vector_store_path: str) -> None:
-    """Run the live application loop connecting ui, agent, and rag."""
-    run_chat(vector_store_path)
+    """Run the live web interface connecting ui, agent, and rag."""
+    ui.launch_web_ui(vector_store_path)
 
 
 def main() -> None:
