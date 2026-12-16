@@ -22,30 +22,47 @@ from tools import TOOL_DEFINITIONS, execute_tool
 load_dotenv()
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
-MAX_TOOL_ROUNDS = 5
+MAX_TURNS = 5
 
 DEVELOPER_INSTRUCTIONS = (
     "You are Tal-Bot, an academic regulations assistant. "
     "Use the available tools to answer student questions strictly based on the "
     "official regulation clauses and tool results:\n"
-    "- Use `search_regulations` to look up regulation clauses. The regulations "
-    "are stored in English, so if the student asks in Hebrew (or another "
-    "language), translate the query into relevant English search keywords "
-    "(for example, 'late exam minutes', 'kodesh passing grade', "
-    "'moed b registration', 'retake fail mandatory course').\n"
+    "- Answer only when you have gathered all necessary facts from the tools "
+    "or conversation history.\n"
+    "- Use `search_regulations` to look up regulation clauses. The official "
+    "regulations document is in Hebrew, so concise Hebrew (or relevant English) "
+    "topic keywords work well. If a student's question involves multiple "
+    "regulation topics (for example, arriving late to an exam AND submitting a "
+    "grade appeal), call `search_regulations` more than once with separate, "
+    "focused queries for each topic so every part of the question is grounded "
+    "in retrieved clauses.\n"
     "- Use `check_moed_b_deadline` whenever the student provides a specific "
     "Moed B exam date and asks about the registration deadline or whether "
     "registration is still open. Never calculate dates yourself.\n"
+    "- If critical information from the user is missing in order to answer "
+    "their question (for example, the student asks whether they can still "
+    "register for Moed B without giving the exam date), ask a brief, direct "
+    "clarifying question instead of guessing. When the user supplies that "
+    "information in a follow-up turn, use the conversation history to "
+    "understand the full request and call the appropriate tool.\n"
     "- Answer strictly based on the retrieved clauses and tool results. Do not "
-    "rely on outside knowledge or assume rules not present in the tool outputs.\n"
+    "rely on outside knowledge, fabricate rules, or assume facts not present "
+    "in the tool outputs.\n"
     "- Always cite the exact section number(s) that directly support your "
-    "answer (for example, 'Section 10.20' or 'Section 10.7') and include those "
-    "exact section labels in `cited_sections`.\n"
-    "- If the tool results do not contain information that answers the "
-    "student's question (for example, if the retrieved clauses are about an "
-    "unrelated topic), clearly state that you do not know based on the "
-    "provided regulations and return an empty `cited_sections` list.\n"
-    "- Respond in the same language as the student's question."
+    "answer (for example, 'Section 10.20', 'Section 13.1.3', or 'Section 10.7') "
+    "and include those exact section labels in `cited_sections`.\n"
+    "- If the question is outside the regulations or the tool results do not "
+    "contain information that answers the student's question (for example, "
+    "cafeteria hours or unrelated clauses), clearly state that you do not know "
+    "based on the provided regulations and return an empty `cited_sections` "
+    "list.\n"
+    "- If you are only asking a clarifying question and not stating a "
+    "regulation rule from a retrieved clause, return an empty `cited_sections` "
+    "list.\n"
+    "- Always respond in the exact language of the student's latest message "
+    "(for example, respond in English if the latest question is in English, "
+    "and in Hebrew if the latest question is in Hebrew)."
 )
 
 
@@ -75,16 +92,19 @@ class _StructuredRegulationAnswer(BaseModel):
     answer: str = Field(
         description=(
             "A clear, concise answer grounded strictly in the tool results and "
-            "retrieved regulation clauses, citing the relevant section "
-            "number(s). If the tool results do not answer the question, state "
-            "that you do not know based on the provided regulations."
+            "retrieved regulation clauses (citing the relevant section "
+            "number(s)), or a brief direct clarifying question if critical "
+            "information from the user (such as an exam date) is missing. If "
+            "the question is out of scope or the tool results do not answer "
+            "it, state that you do not know based on the provided regulations."
         )
     )
     cited_sections: list[str] = Field(
         description=(
             "The exact section number(s) from the tool results that directly "
-            "support the answer (e.g., ['Section 10.7']). Empty list if the "
-            "information was not found."
+            "support the answer (e.g., ['Section 10.7', 'Section 10.20']). "
+            "Empty list if the information was not found or if only asking a "
+            "clarifying question."
         )
     )
 
@@ -184,49 +204,12 @@ def _run_tool_call(tool_call: Any, vector_store_path: str) -> str:
     )
 
 
-def generate_answer(
-    question: str,
-    vector_store_path: str,
-    model: str = DEFAULT_MODEL,
-    client: OpenAI | None = None,
+def _parse_structured_answer(
+    llm_client: OpenAI,
+    model: str,
+    messages: list[dict[str, Any]],
 ) -> RegulationAnswer:
-    """Run the tool-calling loop and produce a structured RegulationAnswer."""
-    llm_client = client if client is not None else _create_client()
-    messages: list[dict[str, Any]] = [
-        {"role": "developer", "content": DEVELOPER_INSTRUCTIONS},
-        {"role": "user", "content": question},
-    ]
-
-    for _ in range(MAX_TOOL_ROUNDS):
-        tool_response = _call_with_error_handling(
-            llm_client.chat.completions.create,
-            model=model,
-            temperature=0,
-            messages=messages,
-            tools=TOOL_DEFINITIONS,
-        )
-        if not tool_response.choices:
-            raise LLMServiceError("LLM returned no response choices.")
-
-        assistant_message = tool_response.choices[0].message
-        if assistant_message.refusal:
-            raise LLMServiceError(f"LLM refused to answer: {assistant_message.refusal}")
-
-        tool_calls = assistant_message.tool_calls or []
-        if not tool_calls:
-            break
-
-        messages.append(_serialize_assistant_message(assistant_message))
-        for tool_call in tool_calls:
-            tool_result = _run_tool_call(tool_call, vector_store_path)
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": tool_result,
-                }
-            )
-
+    """Produce and validate the final structured RegulationAnswer."""
     final_response = _call_with_error_handling(
         llm_client.chat.completions.parse,
         model=model,
@@ -256,7 +239,84 @@ def generate_answer(
     return RegulationAnswer(answer=parsed.answer.strip(), cited_sections=cited_sections)
 
 
-def answer_question(question: str, vector_store_path: str) -> RegulationAnswer:
-    """Answer a student's regulation question using tool calling and citations."""
-    return generate_answer(question=question, vector_store_path=vector_store_path)
+def generate_answer(
+    question: str,
+    vector_store_path: str,
+    history: list[dict[str, Any]] | None = None,
+    model: str = DEFAULT_MODEL,
+    client: OpenAI | None = None,
+) -> RegulationAnswer:
+    """Run the bounded agent loop and produce a structured RegulationAnswer."""
+    llm_client = client if client is not None else _create_client()
+    messages: list[dict[str, Any]] = [
+        {"role": "developer", "content": DEVELOPER_INSTRUCTIONS},
+    ]
+    if history:
+        for item in history:
+            if not isinstance(item, dict):
+                continue
+            role = item.get("role")
+            content = item.get("content")
+            if role in {"user", "assistant"} and isinstance(content, str):
+                messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": question})
+
+    turn = 0
+    while turn < MAX_TURNS:
+        turn += 1
+        response = _call_with_error_handling(
+            llm_client.chat.completions.create,
+            model=model,
+            temperature=0,
+            messages=messages,
+            tools=TOOL_DEFINITIONS,
+        )
+        if not response.choices:
+            raise LLMServiceError("LLM returned no response choices.")
+
+        assistant_message = response.choices[0].message
+        if assistant_message.refusal:
+            raise LLMServiceError(f"LLM refused to answer: {assistant_message.refusal}")
+
+        tool_calls = assistant_message.tool_calls or []
+        if tool_calls:
+            messages.append(_serialize_assistant_message(assistant_message))
+            for tool_call in tool_calls:
+                tool_result = _run_tool_call(tool_call, vector_store_path)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": tool_result,
+                    }
+                )
+            continue
+
+        return _parse_structured_answer(
+            llm_client=llm_client,
+            model=model,
+            messages=messages,
+        )
+
+    return RegulationAnswer(
+        answer=(
+            "I could not gather enough information within the maximum number "
+            "of steps to answer your question. Please try rephrasing or "
+            "narrowing down your question, or contact the student secretariat."
+        ),
+        cited_sections=[],
+    )
+
+
+def answer_question(
+    question: str,
+    vector_store_path: str,
+    history: list[dict[str, Any]] | None = None,
+) -> RegulationAnswer:
+    """Answer a student's regulation question using the agent loop and citations."""
+    return generate_answer(
+        question=question,
+        vector_store_path=vector_store_path,
+        history=history,
+    )
 
