@@ -1,6 +1,7 @@
 """Agent module for answering student regulation questions with tool calling."""
 
 from dataclasses import dataclass
+from datetime import date
 import json
 import os
 from typing import Any
@@ -40,6 +41,10 @@ DEVELOPER_INSTRUCTIONS = (
     "- Use `check_moed_b_deadline` whenever the student provides a specific "
     "Moed B exam date and asks about the registration deadline or whether "
     "registration is still open. Never calculate dates yourself.\n"
+    "- If the student provides a date without a year (for example, '14/01' or "
+    "'January 14'), infer the nearest upcoming occurrence of that date "
+    "relative to today's date (if that day and month have already passed in "
+    "the current year, use next year).\n"
     "- If critical information from the user is missing in order to answer "
     "their question (for example, the student asks whether they can still "
     "register for Moed B without giving the exam date), ask a brief, direct "
@@ -239,6 +244,11 @@ def _parse_structured_answer(
     return RegulationAnswer(answer=parsed.answer.strip(), cited_sections=cited_sections)
 
 
+def _build_developer_instructions() -> str:
+    """Build developer instructions with today's current ISO date included."""
+    return f"Today's date is {date.today().isoformat()}.\n\n{DEVELOPER_INSTRUCTIONS}"
+
+
 def generate_answer(
     question: str,
     vector_store_path: str,
@@ -249,7 +259,7 @@ def generate_answer(
     """Run the bounded agent loop and produce a structured RegulationAnswer."""
     llm_client = client if client is not None else _create_client()
     messages: list[dict[str, Any]] = [
-        {"role": "developer", "content": DEVELOPER_INSTRUCTIONS},
+        {"role": "developer", "content": _build_developer_instructions()},
     ]
     if history:
         for item in history:

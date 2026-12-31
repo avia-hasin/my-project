@@ -6,7 +6,9 @@ from typing import Any
 
 from rag import retrieve_clauses
 
-_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DM_SLASH_PATTERN = re.compile(r"^(\d{1,2})[/.](\d{1,2})$")
+_MD_DASH_PATTERN = re.compile(r"^(\d{1,2})-(\d{1,2})$")
 
 MOED_B_DEADLINE_DAYS = 7
 
@@ -58,7 +60,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": (
                             "The Moed B exam date in YYYY-MM-DD format "
-                            "(for example, '2026-12-25')."
+                            "(for example, '2026-12-25'), or without a year "
+                            "as DD/MM or MM-DD (for example, '14/01' or '01-14')."
                         ),
                     }
                 },
@@ -78,24 +81,73 @@ def search_regulations(query: str, vector_store_path: str) -> str:
     return "\n".join(f"[{clause.section}] {clause.text}" for clause in clauses)
 
 
+def _resolve_nearest_upcoming_date(month: int, day: int, today: date) -> date | None:
+    """Resolve a month/day without a year to the nearest calendar date >= today."""
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+
+    for year_offset in range(0, 9):
+        year = today.year + year_offset
+        try:
+            candidate = date(year, month, day)
+        except ValueError:
+            if month == 2 and day == 29:
+                continue
+            return None
+        if candidate >= today:
+            return candidate
+    return None
+
+
+def _parse_exam_date(cleaned_date: str, today: date) -> tuple[date | None, bool]:
+    """Parse YYYY-MM-DD, DD/MM (or DD.MM), or MM-DD into a concrete date.
+
+    Returns (parsed_date, matched_format).
+    """
+    if _ISO_DATE_PATTERN.match(cleaned_date):
+        try:
+            return datetime.strptime(cleaned_date, "%Y-%m-%d").date(), True
+        except ValueError:
+            return None, True
+
+    dm_match = _DM_SLASH_PATTERN.match(cleaned_date)
+    if dm_match:
+        day, month = int(dm_match.group(1)), int(dm_match.group(2))
+        return _resolve_nearest_upcoming_date(month=month, day=day, today=today), True
+
+    md_match = _MD_DASH_PATTERN.match(cleaned_date)
+    if md_match:
+        first, second = int(md_match.group(1)), int(md_match.group(2))
+        if 1 <= first <= 12:
+            month, day = first, second
+        elif 1 <= second <= 12:
+            day, month = first, second
+        else:
+            return None, True
+        return _resolve_nearest_upcoming_date(month=month, day=day, today=today), True
+
+    return None, False
+
+
 def check_moed_b_deadline(exam_date: str) -> str:
     """Calculate the Moed B registration deadline (Section 10.7) and status."""
     cleaned_date = exam_date.strip()
-    if not _DATE_PATTERN.match(cleaned_date):
+    today = date.today()
+    parsed_exam_date, matched_format = _parse_exam_date(cleaned_date, today)
+
+    if not matched_format:
         return (
             f"Invalid exam date '{exam_date}'. "
-            "Please provide the exam date in YYYY-MM-DD format (e.g., 2026-12-25)."
+            "Please provide the exam date in YYYY-MM-DD format (e.g., 2026-12-25) "
+            "or without a year as DD/MM or MM-DD (e.g., 14/01 or 01-14)."
         )
 
-    try:
-        parsed_exam_date = datetime.strptime(cleaned_date, "%Y-%m-%d").date()
-    except ValueError:
+    if parsed_exam_date is None:
         return (
             f"Invalid calendar date '{exam_date}'. "
-            "Please provide a valid date in YYYY-MM-DD format (e.g., 2026-12-25)."
+            "Please provide a valid date in YYYY-MM-DD, DD/MM, or MM-DD format."
         )
 
-    today = date.today()
     deadline = parsed_exam_date - timedelta(days=MOED_B_DEADLINE_DAYS)
 
     if today > parsed_exam_date:
