@@ -19,11 +19,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "search_regulations",
             "description": (
                 "Search the official student regulations for clauses relevant to "
-                "the student's question. The regulations index is in English, so "
-                "if the user asks in Hebrew or another language, pass relevant "
-                "English search keywords (for example: 'late exam minutes', "
-                "'kodesh passing grade', 'moed b registration', "
-                "'retake fail mandatory course')."
+                "the student's question. The regulations document is in Hebrew, so "
+                "always pass concise Hebrew search keywords, even when the "
+                "student asks in English (for example: 'איחור לבחינה דקות', "
+                "'ציון עובר לימודי קודש', 'הרשמה למועד ב', "
+                "'קורס חובה נכשל חזרה')."
             ),
             "parameters": {
                 "type": "object",
@@ -31,8 +31,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "query": {
                         "type": "string",
                         "description": (
-                            "English search keywords describing the student's "
-                            "regulation question."
+                            "Concise Hebrew search keywords describing the "
+                            "student's regulation question (always in Hebrew, "
+                            "even if the student asked in English)."
                         ),
                     }
                 },

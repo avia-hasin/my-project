@@ -5,6 +5,7 @@ from datetime import date
 import json
 import os
 from typing import Any
+import unicodedata
 
 from dotenv import load_dotenv
 from openai import (
@@ -24,6 +25,7 @@ load_dotenv()
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MAX_TURNS = 5
+MAX_REWRITE_RETRIES = 2
 
 DEVELOPER_INSTRUCTIONS = (
     "You are Tal-Bot, an academic regulations assistant. "
@@ -244,6 +246,57 @@ def _parse_structured_answer(
     return RegulationAnswer(answer=parsed.answer.strip(), cited_sections=cited_sections)
 
 
+def _has_unexpected_script_letters(text: str, question: str) -> bool:
+    """Return True if text has letters outside Hebrew/Latin not present in question."""
+    allowed_from_question = set(question)
+    for ch in text:
+        if not unicodedata.category(ch).startswith("L"):
+            continue
+        if ch in allowed_from_question:
+            continue
+        char_name = unicodedata.name(ch, "")
+        if "HEBREW" not in char_name and "LATIN" not in char_name:
+            return True
+    return False
+
+
+def _finalize_answer_with_script_check(
+    llm_client: OpenAI,
+    model: str,
+    messages: list[dict[str, Any]],
+    question: str,
+) -> RegulationAnswer:
+    """Parse the final structured answer and rewrite if stray non-Hebrew/Latin letters appear."""
+    result = _parse_structured_answer(
+        llm_client=llm_client,
+        model=model,
+        messages=messages,
+    )
+    rewrite_messages = list(messages)
+    for _ in range(MAX_REWRITE_RETRIES):
+        combined_text = f"{result.answer} {' '.join(result.cited_sections)}"
+        if not _has_unexpected_script_letters(combined_text, question):
+            return result
+        rewrite_messages.append({"role": "assistant", "content": result.answer})
+        rewrite_messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "Rewrite your previous answer with the exact same facts and "
+                    "cited section numbers, using only the language of the "
+                    "student's question. Do not include letters from any other "
+                    "alphabet."
+                ),
+            }
+        )
+        result = _parse_structured_answer(
+            llm_client=llm_client,
+            model=model,
+            messages=rewrite_messages,
+        )
+    return result
+
+
 def _build_developer_instructions() -> str:
     """Build developer instructions with today's current ISO date included."""
     return f"Today's date is {date.today().isoformat()}.\n\n{DEVELOPER_INSTRUCTIONS}"
@@ -302,10 +355,11 @@ def generate_answer(
                 )
             continue
 
-        return _parse_structured_answer(
+        return _finalize_answer_with_script_check(
             llm_client=llm_client,
             model=model,
             messages=messages,
+            question=question,
         )
 
     return RegulationAnswer(
